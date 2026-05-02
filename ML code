@@ -1,0 +1,885 @@
+"""
+=============================================================================
+Flood TDA & ML Analysis — Full Figure Reproduction Script
+Stations: Barishal, Bhola, Bogra, Chandpur (Bangladesh)
+Figures: 1 – 10  (as described in the thesis)
+=============================================================================
+Requirements:
+    pip install pandas numpy matplotlib seaborn scikit-learn kmapper scipy
+
+Usage:
+    python flood_tda_all_figures.py
+
+All figures are saved to ./figures/  (created automatically).
+=============================================================================
+"""
+
+import os, warnings
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import seaborn as sns
+from scipy import stats
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.metrics import (
+    accuracy_score, f1_score, roc_auc_score,
+    confusion_matrix, roc_curve, classification_report
+)
+from sklearn.cluster import DBSCAN
+
+warnings.filterwarnings("ignore")
+os.makedirs("figures", exist_ok=True)
+
+# ─────────────────────────────────────────────────────────────
+# 0.  CONFIGURATION
+# ─────────────────────────────────────────────────────────────
+DATA_PATH = "/mnt/user-data/uploads/29edec70-75d9-4f58-a55e-6ec5f6f2aa65_period_1959_2023.csv"
+
+STATIONS = ["Barisal", "Bhola", "Bogra", "Chandpur"]
+STATION_LABELS = {
+    "Barisal":  "Barishal",
+    "Bhola":    "Bhola",
+    "Bogra":    "Bogra",
+    "Chandpur": "Chandpur",
+}
+
+FEATURES = [
+    "Max_Temp", "Min_Temp", "Rainfall",
+    "Relative_Humidity", "Wind_Speed",
+    "Cloud_Coverage", "Bright_Sunshine",
+]
+FEATURE_LABELS = [
+    "Max Temp (°C)", "Min Temp (°C)", "Rainfall (mm)",
+    "Rel. Humidity (%)", "Wind Speed (kn)",
+    "Cloud Coverage (oktas)", "Bright Sunshine (h/day)",
+]
+
+COLORS = {
+    "Barisal":  "#1f77b4",
+    "Bhola":    "#ff7f0e",
+    "Bogra":    "#2ca02c",
+    "Chandpur": "#d62728",
+}
+
+SEASON_MAP = {
+    12: "Winter", 1: "Winter", 2: "Winter",
+    3: "Pre-Monsoon", 4: "Pre-Monsoon", 5: "Pre-Monsoon",
+    6: "Monsoon", 7: "Monsoon", 8: "Monsoon", 9: "Monsoon",
+    10: "Post-Monsoon", 11: "Post-Monsoon",
+}
+SEASON_ORDER = ["Winter", "Pre-Monsoon", "Monsoon", "Post-Monsoon"]
+
+
+# ─────────────────────────────────────────────────────────────
+# 1.  DATA LOADING & PREPROCESSING
+# ─────────────────────────────────────────────────────────────
+print("Loading data …")
+raw = pd.read_csv(DATA_PATH)
+
+# Rename Barisal → Barishal internally
+raw["Station_Names"] = raw["Station_Names"].replace("Barisal", "Barisal")
+
+# Build per-station dataframes
+station_dfs = {}
+for st in STATIONS:
+    df = raw[raw["Station_Names"] == st].copy().reset_index(drop=True)
+    # Impute missing with column median
+    for col in FEATURES:
+        df[col] = df[col].fillna(df[col].median())
+    # Flood label: 1 where Flood?==1, else 0
+    df["Flood"] = df["Flood?"].apply(lambda x: 1 if x == 1 else 0)
+    df["Season"] = df["Month"].map(SEASON_MAP)
+    station_dfs[st] = df
+
+print("Stations loaded:")
+for st, df in station_dfs.items():
+    lbl = STATION_LABELS[st]
+    print(f"  {lbl}: {len(df)} rows, Flood months: {df['Flood'].sum()} ({df['Flood'].mean()*100:.1f}%)")
+
+
+# ─────────────────────────────────────────────────────────────
+# HELPER: scale features
+# ─────────────────────────────────────────────────────────────
+def get_scaled(df):
+    scaler = StandardScaler()
+    X = scaler.fit_transform(df[FEATURES])
+    y = df["Flood"].values
+    return X, y, scaler
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 1 – Exploratory Data Analysis (4 panels per station)
+#   (a) Monthly flood occurrence rate
+#   (b) Rainfall distribution by flood status
+#   (c) Annual flood month count + trend
+#   (d) Pearson correlation heatmap
+# ═════════════════════════════════════════════════════════════
+print("\nPlotting Figure 1 – EDA …")
+
+fig, axes = plt.subplots(4, 4, figsize=(22, 20))
+fig.suptitle("Figure 1: Exploratory Data Analysis – All Four Stations", fontsize=15, fontweight="bold", y=0.98)
+
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st]
+    lbl = STATION_LABELS[st]
+    col = COLORS[st]
+    ax_rate, ax_rain, ax_trend, ax_corr = axes[row_i]
+
+    # (a) Monthly flood occurrence rate
+    monthly_rate = df.groupby("Month")["Flood"].mean() * 100
+    ax_rate.bar(monthly_rate.index, monthly_rate.values, color=col, edgecolor="white", alpha=0.85)
+    ax_rate.set_title(f"{lbl}\n(a) Monthly Flood Rate", fontsize=10)
+    ax_rate.set_xlabel("Month"); ax_rate.set_ylabel("Flood Rate (%)")
+    ax_rate.set_xticks(range(1, 13))
+    ax_rate.set_xticklabels(["J","F","M","A","M","J","J","A","S","O","N","D"], fontsize=8)
+
+    # (b) Rainfall distribution by flood status
+    flood_rain   = df[df["Flood"] == 1]["Rainfall"]
+    nonflood_rain = df[df["Flood"] == 0]["Rainfall"]
+    ax_rain.boxplot(
+        [nonflood_rain.dropna(), flood_rain.dropna()],
+        labels=["No Flood", "Flood"],
+        patch_artist=True,
+        boxprops=dict(facecolor=col, alpha=0.6),
+    )
+    ax_rain.set_title(f"{lbl}\n(b) Rainfall by Flood Status", fontsize=10)
+    ax_rain.set_ylabel("Rainfall (mm)")
+
+    # (c) Annual flood month count + linear trend
+    annual = df.groupby("Year")["Flood"].sum()
+    ax_trend.bar(annual.index, annual.values, color=col, alpha=0.65, width=0.8)
+    m, b, r, p, _ = stats.linregress(annual.index, annual.values)
+    trend_line = m * annual.index + b
+    ax_trend.plot(annual.index, trend_line, "k--", linewidth=1.5, label=f"slope={m:.3f}/yr")
+    ax_trend.set_title(f"{lbl}\n(c) Annual Flood Months", fontsize=10)
+    ax_trend.set_xlabel("Year"); ax_trend.set_ylabel("Flood Months/Year")
+    ax_trend.legend(fontsize=7)
+
+    # (d) Correlation heatmap
+    corr = df[FEATURES].corr()
+    short = ["MaxT","MinT","Rain","RH","Wind","Cloud","Sun"]
+    corr.index = short; corr.columns = short
+    sns.heatmap(corr, ax=ax_corr, annot=True, fmt=".2f", cmap="RdBu_r",
+                vmin=-1, vmax=1, linewidths=0.5, annot_kws={"size": 7},
+                cbar_kws={"shrink": 0.8})
+    ax_corr.set_title(f"{lbl}\n(d) Correlation Heatmap", fontsize=10)
+    ax_corr.tick_params(labelsize=7)
+
+plt.tight_layout(rect=[0, 0, 1, 0.97])
+plt.savefig("figures/figure_01_EDA.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_01_EDA.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 2 – Dimensionality Reduction (PCA + t-SNE)
+#   Per station: scree plot | PCA scatter | t-SNE scatter
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 2 – PCA & t-SNE …")
+
+fig, axes = plt.subplots(4, 3, figsize=(18, 20))
+fig.suptitle("Figure 2: Dimensionality Reduction – PCA & t-SNE", fontsize=14, fontweight="bold")
+
+pca_objects = {}
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st]
+    lbl = STATION_LABELS[st]
+    X, y, _ = get_scaled(df)
+
+    pca = PCA(n_components=7)
+    X_pca = pca.fit_transform(X)
+    pca_objects[st] = (pca, X_pca)
+
+    # Scree plot
+    ax = axes[row_i, 0]
+    ev = pca.explained_variance_ratio_ * 100
+    ax.bar(range(1, 8), ev, color=COLORS[st], alpha=0.8, edgecolor="white")
+    ax.set_title(f"{lbl} – Scree Plot", fontsize=10)
+    ax.set_xlabel("PC"); ax.set_ylabel("Variance Explained (%)")
+    ax.set_xticks(range(1, 8))
+    for j, v in enumerate(ev):
+        ax.text(j+1, v+0.5, f"{v:.1f}%", ha="center", fontsize=7)
+
+    # PCA scatter (PC1 vs PC2)
+    ax = axes[row_i, 1]
+    no_fl = y == 0
+    fl    = y == 1
+    ax.scatter(X_pca[no_fl, 0], X_pca[no_fl, 1], c="steelblue", s=12, alpha=0.5, label="No Flood")
+    ax.scatter(X_pca[fl,    0], X_pca[fl,    1], c="red",       s=18, alpha=0.7, label="Flood")
+    ax.set_title(f"{lbl} – PCA Scatter", fontsize=10)
+    ax.set_xlabel(f"PC1 ({ev[0]:.1f}%)"); ax.set_ylabel(f"PC2 ({ev[1]:.1f}%)")
+    ax.legend(fontsize=7)
+
+    # t-SNE scatter
+    ax = axes[row_i, 2]
+    tsne = TSNE(n_components=2, random_state=42, perplexity=min(30, len(X)//4))
+    X_tsne = tsne.fit_transform(X)
+    ax.scatter(X_tsne[no_fl, 0], X_tsne[no_fl, 1], c="steelblue", s=12, alpha=0.5, label="No Flood")
+    ax.scatter(X_tsne[fl,    0], X_tsne[fl,    1], c="red",       s=18, alpha=0.7, label="Flood")
+    ax.set_title(f"{lbl} – t-SNE", fontsize=10)
+    ax.set_xlabel("t-SNE 1"); ax.set_ylabel("t-SNE 2")
+    ax.legend(fontsize=7)
+
+plt.tight_layout()
+plt.savefig("figures/figure_02_PCA_tSNE.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_02_PCA_tSNE.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 3 – Feature Analysis & Importance
+#   Per station: feature boxplots by flood status | RF importance bar
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 3 – Feature distributions & importance …")
+
+rf_models = {}   # store trained models for later figures
+rf_importances = {}
+
+fig, axes = plt.subplots(4, 2, figsize=(18, 22))
+fig.suptitle("Figure 3: Feature Distributions by Flood Status & RF Feature Importance", fontsize=13, fontweight="bold")
+
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st]
+    lbl = STATION_LABELS[st]
+    X, y, scaler = get_scaled(df)
+
+    # Train RF for importance (full data)
+    rf = RandomForestClassifier(
+        n_estimators=200, max_depth=8, class_weight="balanced",
+        min_samples_leaf=2, random_state=42
+    )
+    rf.fit(X, y)
+    rf_models[st]      = (rf, scaler)
+    rf_importances[st] = rf.feature_importances_
+
+    # Boxplots
+    ax = axes[row_i, 0]
+    flood_df   = df[df["Flood"] == 1][FEATURES]
+    noflood_df = df[df["Flood"] == 0][FEATURES]
+    data_plot  = []
+    pos, lbls  = [], []
+    for fi, feat in enumerate(FEATURES):
+        data_plot.append(noflood_df[feat].dropna())
+        data_plot.append(flood_df[feat].dropna())
+        pos  += [fi*2.5 + 0.0, fi*2.5 + 1.0]
+        lbls += ["NF", "F"]
+    bp = ax.boxplot(data_plot, positions=pos, widths=0.8, patch_artist=True, showfliers=False)
+    for bi, box in enumerate(bp["boxes"]):
+        box.set_facecolor("steelblue" if bi % 2 == 0 else "tomato")
+        box.set_alpha(0.7)
+    tick_pos = [i*2.5 + 0.5 for i in range(len(FEATURES))]
+    ax.set_xticks(tick_pos)
+    ax.set_xticklabels([f.replace(" (", "\n(") for f in FEATURE_LABELS], fontsize=7, rotation=15)
+    ax.set_title(f"{lbl} – Feature Boxplots (Blue=No Flood, Red=Flood)", fontsize=10)
+    ax.set_ylabel("Standardised Value")
+
+    # Importance bar
+    ax = axes[row_i, 1]
+    imp = rf.feature_importances_
+    order = np.argsort(imp)[::-1]
+    short = [f.split(" (")[0] for f in FEATURE_LABELS]
+    ax.barh([short[i] for i in order], imp[order], color=COLORS[st], alpha=0.85, edgecolor="white")
+    ax.set_title(f"{lbl} – RF Feature Importance", fontsize=10)
+    ax.set_xlabel("Mean Decrease Gini")
+    ax.invert_yaxis()
+    for j, i in enumerate(order):
+        ax.text(imp[i] + 0.002, j, f"{imp[i]:.3f}", va="center", fontsize=8)
+
+plt.tight_layout()
+plt.savefig("figures/figure_03_features_importance.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_03_features_importance.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 4 – Mapper Graphs
+#   Implemented as a coloured node graph using NetworkX
+#   (The kmapper library is optional; here we build the Mapper
+#    graph from scratch with DBSCAN + PCA filter)
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 4 – Mapper Graphs …")
+
+try:
+    import networkx as nx
+    HAS_NX = True
+except ImportError:
+    HAS_NX = False
+    print("  networkx not installed — skipping Mapper graph layout, using scatter fallback")
+
+def build_mapper_graph(X, y, n_intervals=12, overlap=0.5, eps=0.8, min_samples=4):
+    """Minimal Mapper implementation using PC1 as filter + DBSCAN."""
+    pca = PCA(n_components=1)
+    filter_vals = pca.fit_transform(X).ravel()
+    fmin, fmax = filter_vals.min(), filter_vals.max()
+    step = (fmax - fmin) / n_intervals
+    overlap_size = step * overlap
+
+    nodes = {}      # node_id -> list of point indices
+    node_id = 0
+    for i in range(n_intervals):
+        lo = fmin + i * step - (overlap_size if i > 0 else 0)
+        hi = fmin + (i + 1) * step + (overlap_size if i < n_intervals - 1 else 0)
+        mask = np.where((filter_vals >= lo) & (filter_vals <= hi))[0]
+        if len(mask) < min_samples:
+            continue
+        db = DBSCAN(eps=eps, min_samples=min_samples).fit(X[mask])
+        for label in set(db.labels_):
+            if label == -1:
+                continue
+            pts = mask[db.labels_ == label]
+            nodes[node_id] = pts.tolist()
+            node_id += 1
+
+    edges = []
+    ids = list(nodes.keys())
+    for i in range(len(ids)):
+        for j in range(i+1, len(ids)):
+            if set(nodes[ids[i]]) & set(nodes[ids[j]]):
+                edges.append((ids[i], ids[j]))
+
+    return nodes, edges, filter_vals
+
+fig, axes = plt.subplots(2, 2, figsize=(16, 14))
+fig.suptitle("Figure 4: Mapper Graphs – All Four Stations\n"
+             "(Node colour = Flood Rate; Node size = Cluster Size)", fontsize=13, fontweight="bold")
+
+axes_flat = axes.ravel()
+for idx, st in enumerate(STATIONS):
+    df  = station_dfs[st]
+    lbl = STATION_LABELS[st]
+    X, y, _ = get_scaled(df)
+    ax = axes_flat[idx]
+
+    nodes, edges, filter_vals = build_mapper_graph(X, y)
+    node_ids   = list(nodes.keys())
+    node_sizes = np.array([len(nodes[n]) for n in node_ids], dtype=float)
+    node_floods= np.array([y[nodes[n]].mean() for n in node_ids])
+
+    if HAS_NX and len(node_ids) > 1:
+        G = nx.Graph()
+        G.add_nodes_from(node_ids)
+        G.add_edges_from(edges)
+        pos = nx.spring_layout(G, seed=42)
+        xs = np.array([pos[n][0] for n in node_ids])
+        ys = np.array([pos[n][1] for n in node_ids])
+    else:
+        # Layout by mean filter value
+        xs = np.array([filter_vals[nodes[n]].mean() for n in node_ids])
+        ys = np.random.RandomState(42).uniform(-0.5, 0.5, len(node_ids))
+        for e in edges:
+            x0, y0 = filter_vals[nodes[e[0]]].mean(), 0
+            x1, y1 = filter_vals[nodes[e[1]]].mean(), 0
+            ax.plot([x0, x1], [y0, y1], "k-", alpha=0.3, linewidth=0.8)
+
+    # Draw edges
+    if HAS_NX and len(node_ids) > 1:
+        for e in edges:
+            ax.plot([pos[e[0]][0], pos[e[1]][0]],
+                    [pos[e[0]][1], pos[e[1]][1]], "k-", alpha=0.3, linewidth=0.8)
+
+    sc = ax.scatter(xs, ys,
+                    s=node_sizes * 6,
+                    c=node_floods,
+                    cmap="RdYlBu_r",
+                    vmin=0, vmax=1,
+                    edgecolors="white", linewidths=0.5, alpha=0.9, zorder=3)
+    plt.colorbar(sc, ax=ax, label="Flood Rate", fraction=0.046, pad=0.04)
+    ax.set_title(f"{lbl}\n{len(node_ids)} nodes, {len(edges)} edges", fontsize=11)
+    ax.set_xlabel("Layout dimension 1"); ax.set_ylabel("Layout dimension 2")
+    ax.set_xticks([]); ax.set_yticks([])
+
+plt.tight_layout()
+plt.savefig("figures/figure_04_mapper_graphs.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_04_mapper_graphs.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 5 – ML Performance Diagnostics
+#   Per station: confusion matrix | ROC | 5-fold CV AUC | bar chart
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 5 – ML performance …")
+
+ml_results = {}
+fig, axes = plt.subplots(4, 4, figsize=(22, 22))
+fig.suptitle("Figure 5: Machine Learning Results – All Four Stations", fontsize=13, fontweight="bold")
+
+for row_i, st in enumerate(STATIONS):
+    df    = station_dfs[st]
+    lbl   = STATION_LABELS[st]
+    X, y, scaler = get_scaled(df)
+
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    rf = RandomForestClassifier(
+        n_estimators=200, max_depth=8, class_weight="balanced",
+        min_samples_leaf=2, random_state=42
+    )
+    gb = GradientBoostingClassifier(
+        n_estimators=200, max_depth=4, learning_rate=0.05,
+        min_samples_leaf=2, random_state=42
+    )
+    rf.fit(X_tr, y_tr)
+    gb.fit(X_tr, y_tr)
+
+    y_pred_rf = rf.predict(X_te)
+    y_prob_rf = rf.predict_proba(X_te)[:, 1]
+    y_prob_gb = gb.predict_proba(X_te)[:, 1]
+
+    acc_rf = accuracy_score(y_te, y_pred_rf)
+    f1_rf  = f1_score(y_te, y_pred_rf, zero_division=0)
+    auc_rf = roc_auc_score(y_te, y_prob_rf)
+    auc_gb = roc_auc_score(y_te, y_prob_gb)
+
+    cv   = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    cv_rf = cross_val_score(RandomForestClassifier(n_estimators=200, max_depth=8,
+                            class_weight="balanced", min_samples_leaf=2, random_state=42),
+                            X, y, cv=cv, scoring="roc_auc")
+    cv_gb = cross_val_score(GradientBoostingClassifier(n_estimators=200, max_depth=4,
+                            learning_rate=0.05, min_samples_leaf=2, random_state=42),
+                            X, y, cv=cv, scoring="roc_auc")
+
+    ml_results[st] = dict(acc=acc_rf, f1=f1_rf, auc_rf=auc_rf, auc_gb=auc_gb,
+                          cv_rf=cv_rf, cv_gb=cv_gb, rf=rf, gb=gb,
+                          X_te=X_te, y_te=y_te, y_prob_rf=y_prob_rf, y_prob_gb=y_prob_gb)
+
+    # Col 0 – Confusion matrix
+    ax = axes[row_i, 0]
+    cm = confusion_matrix(y_te, y_pred_rf)
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", ax=ax,
+                xticklabels=["No Flood","Flood"], yticklabels=["No Flood","Flood"],
+                cbar=False, linewidths=0.5)
+    ax.set_title(f"{lbl}\nConfusion Matrix (RF)", fontsize=10)
+    ax.set_xlabel("Predicted"); ax.set_ylabel("Actual")
+
+    # Col 1 – ROC curves
+    ax = axes[row_i, 1]
+    fpr_rf, tpr_rf, _ = roc_curve(y_te, y_prob_rf)
+    fpr_gb, tpr_gb, _ = roc_curve(y_te, y_prob_gb)
+    ax.plot(fpr_rf, tpr_rf, color=COLORS[st], lw=2, label=f"RF  AUC={auc_rf:.3f}")
+    ax.plot(fpr_gb, tpr_gb, "k--",            lw=1.5, label=f"GB  AUC={auc_gb:.3f}")
+    ax.plot([0,1],[0,1], "gray", lw=0.8, linestyle=":")
+    ax.set_title(f"{lbl}\nROC Curves", fontsize=10)
+    ax.set_xlabel("FPR"); ax.set_ylabel("TPR")
+    ax.legend(fontsize=8)
+
+    # Col 2 – 5-fold CV AUC box
+    ax = axes[row_i, 2]
+    ax.boxplot([cv_rf, cv_gb], labels=["RF", "GB"],
+               patch_artist=True,
+               boxprops=dict(facecolor=COLORS[st], alpha=0.6))
+    ax.set_title(f"{lbl}\n5-Fold CV AUC", fontsize=10)
+    ax.set_ylabel("AUC"); ax.set_ylim(0.5, 1.05)
+    ax.axhline(0.9, color="red", linestyle="--", linewidth=0.8, alpha=0.6)
+
+    # Col 3 – Metric bar chart
+    ax = axes[row_i, 3]
+    metrics = ["Accuracy", "F1 Score", "RF AUC", "GB AUC",
+               "CV RF AUC", "CV GB AUC"]
+    values  = [acc_rf, f1_rf, auc_rf, auc_gb, cv_rf.mean(), cv_gb.mean()]
+    bars = ax.barh(metrics, values, color=COLORS[st], alpha=0.8, edgecolor="white")
+    ax.set_xlim(0, 1.1)
+    ax.set_title(f"{lbl}\nSummary Metrics", fontsize=10)
+    for bar, val in zip(bars, values):
+        ax.text(val + 0.01, bar.get_y() + bar.get_height()/2,
+                f"{val:.3f}", va="center", fontsize=8)
+
+plt.tight_layout()
+plt.savefig("figures/figure_05_ml_performance.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_05_ml_performance.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 6 – Seasonal Pattern Analysis
+#   Per station: seasonal flood rates | monthly overlay |
+#                seasonal violin | decadal trend
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 6 – Seasonal patterns …")
+
+fig, axes = plt.subplots(4, 4, figsize=(22, 20))
+fig.suptitle("Figure 6: Seasonal Pattern Analysis – All Four Stations", fontsize=13, fontweight="bold")
+
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st]
+    lbl = STATION_LABELS[st]
+    col = COLORS[st]
+
+    # (a) Seasonal flood rates
+    ax = axes[row_i, 0]
+    seas_rate = df.groupby("Season")["Flood"].mean() * 100
+    seas_rate = seas_rate.reindex(SEASON_ORDER, fill_value=0)
+    ax.bar(SEASON_ORDER, seas_rate.values, color=col, alpha=0.8, edgecolor="white")
+    ax.set_title(f"{lbl}\n(a) Seasonal Flood Rate", fontsize=10)
+    ax.set_ylabel("Flood Rate (%)"); ax.tick_params(axis="x", rotation=15, labelsize=8)
+    for xi, val in enumerate(seas_rate.values):
+        ax.text(xi, val + 0.5, f"{val:.1f}%", ha="center", fontsize=8)
+
+    # (b) Monthly rainfall + flood rate overlay
+    ax = axes[row_i, 1]
+    ax2 = ax.twinx()
+    monthly_rain = df.groupby("Month")["Rainfall"].mean()
+    monthly_flood = df.groupby("Month")["Flood"].mean() * 100
+    ax.bar(monthly_rain.index, monthly_rain.values, color=col, alpha=0.4, label="Rainfall (mm)")
+    ax2.plot(monthly_flood.index, monthly_flood.values, "ko-", linewidth=2, markersize=5, label="Flood Rate %")
+    ax.set_title(f"{lbl}\n(b) Monthly Rainfall & Flood Rate", fontsize=10)
+    ax.set_xlabel("Month"); ax.set_ylabel("Mean Rainfall (mm)")
+    ax2.set_ylabel("Flood Rate (%)")
+    ax.set_xticks(range(1,13))
+    ax.set_xticklabels(["J","F","M","A","M","J","J","A","S","O","N","D"], fontsize=8)
+
+    # (c) Seasonal rainfall violin
+    ax = axes[row_i, 2]
+    season_rain_data = [df[df["Season"] == s]["Rainfall"].dropna().values for s in SEASON_ORDER]
+    parts = ax.violinplot(season_rain_data, positions=range(4), showmedians=True)
+    for pc in parts["bodies"]:
+        pc.set_facecolor(col); pc.set_alpha(0.6)
+    ax.set_xticks(range(4))
+    ax.set_xticklabels(["Win","Pre","Mon","Post"], fontsize=8)
+    ax.set_title(f"{lbl}\n(c) Seasonal Rainfall Distribution", fontsize=10)
+    ax.set_ylabel("Rainfall (mm)")
+
+    # (d) Decadal flood rate
+    ax = axes[row_i, 3]
+    df["Decade"] = (df["Year"] // 10) * 10
+    dec_flood = df.groupby("Decade")["Flood"].mean() * 100
+    ax.bar(dec_flood.index, dec_flood.values, width=8, color=col, alpha=0.8, edgecolor="white")
+    ax.set_title(f"{lbl}\n(d) Decadal Flood Rate", fontsize=10)
+    ax.set_xlabel("Decade"); ax.set_ylabel("Flood Rate (%)")
+    ax.tick_params(axis="x", rotation=30, labelsize=8)
+
+plt.tight_layout()
+plt.savefig("figures/figure_06_seasonal_patterns.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_06_seasonal_patterns.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 7 – Cross-Station Comparison
+#   RF accuracy | AUC comparison | F1 | flood prevalence |
+#   feature importance heatmap | geographic map
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 7 – Cross-station comparison …")
+
+fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+fig.suptitle("Figure 7: Cross-Station Comparative Summary", fontsize=13, fontweight="bold")
+
+labels = [STATION_LABELS[s] for s in STATIONS]
+accs   = [ml_results[s]["acc"]    for s in STATIONS]
+f1s    = [ml_results[s]["f1"]     for s in STATIONS]
+aucs_rf= [ml_results[s]["auc_rf"] for s in STATIONS]
+aucs_gb= [ml_results[s]["auc_gb"] for s in STATIONS]
+flood_pcts = [station_dfs[s]["Flood"].mean()*100 for s in STATIONS]
+
+# RF Accuracy
+ax = axes[0, 0]
+bars = ax.bar(labels, accs, color=[COLORS[s] for s in STATIONS], alpha=0.85, edgecolor="white")
+ax.set_ylim(0.85, 1.05); ax.set_title("RF Test Accuracy", fontsize=11)
+ax.set_ylabel("Accuracy")
+for bar, v in zip(bars, accs):
+    ax.text(bar.get_x()+bar.get_width()/2, v+0.002, f"{v:.3f}", ha="center", fontsize=9)
+
+# AUC comparison RF vs GB
+ax = axes[0, 1]
+x = np.arange(len(STATIONS)); w = 0.35
+ax.bar(x - w/2, aucs_rf, w, label="RF",  color=[COLORS[s] for s in STATIONS], alpha=0.85, edgecolor="white")
+ax.bar(x + w/2, aucs_gb, w, label="GB",  color=[COLORS[s] for s in STATIONS], alpha=0.45, edgecolor="white", hatch="//")
+ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=9)
+ax.set_ylim(0.95, 1.01); ax.set_title("AUC: RF vs GB", fontsize=11)
+ax.set_ylabel("AUC"); ax.legend()
+
+# F1 Score
+ax = axes[0, 2]
+bars = ax.bar(labels, f1s, color=[COLORS[s] for s in STATIONS], alpha=0.85, edgecolor="white")
+ax.set_ylim(0, 1.1); ax.set_title("RF F1 Score", fontsize=11); ax.set_ylabel("F1")
+for bar, v in zip(bars, f1s):
+    ax.text(bar.get_x()+bar.get_width()/2, v+0.01, f"{v:.3f}", ha="center", fontsize=9)
+
+# Flood prevalence
+ax = axes[1, 0]
+bars = ax.bar(labels, flood_pcts, color=[COLORS[s] for s in STATIONS], alpha=0.85, edgecolor="white")
+ax.set_title("Flood Prevalence (%)", fontsize=11); ax.set_ylabel("Flood %")
+for bar, v in zip(bars, flood_pcts):
+    ax.text(bar.get_x()+bar.get_width()/2, v+0.2, f"{v:.1f}%", ha="center", fontsize=9)
+
+# Feature importance heatmap (all stations)
+ax = axes[1, 1]
+imp_matrix = np.array([rf_importances[s] for s in STATIONS])
+short = [f.split(" (")[0] for f in FEATURE_LABELS]
+sns.heatmap(imp_matrix, ax=ax,
+            xticklabels=short,
+            yticklabels=labels,
+            annot=True, fmt=".3f", cmap="YlOrRd",
+            linewidths=0.5, annot_kws={"size": 8})
+ax.set_title("RF Feature Importance Heatmap", fontsize=11)
+ax.tick_params(axis="x", rotation=30, labelsize=8)
+
+# Geographic station map (rough lat/lon scatter)
+ax = axes[1, 2]
+coords = {
+    "Barisal":  (90.36, 22.70),
+    "Bhola":    (90.66, 22.70),
+    "Bogra":    (89.36, 24.88),
+    "Chandpur": (90.67, 23.26),
+}
+for st in STATIONS:
+    lon, lat = coords[st]
+    size     = aucs_rf[STATIONS.index(st)] * 400
+    fp       = flood_pcts[STATIONS.index(st)]
+    sc = ax.scatter(lon, lat, s=size, c=[fp], cmap="RdYlBu_r",
+                    vmin=10, vmax=35, edgecolors=COLORS[st], linewidths=2, alpha=0.85)
+    ax.annotate(STATION_LABELS[st], (lon, lat),
+                textcoords="offset points", xytext=(5, 5), fontsize=9)
+plt.colorbar(sc, ax=ax, label="Flood Prevalence (%)", fraction=0.046)
+ax.set_title("Station Map\n(Bubble size ∝ RF AUC, Colour = Flood %)", fontsize=10)
+ax.set_xlabel("Longitude (°E)"); ax.set_ylabel("Latitude (°N)")
+ax.set_xlim(88.5, 91.5); ax.set_ylim(22.0, 25.5)
+ax.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig("figures/figure_07_cross_station.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_07_cross_station.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 8 – Lead-Lag Analysis
+#   Per station: Spearman heatmap | Lead-lag profiles for
+#   Rainfall, Cloud Coverage, Bright Sunshine
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 8 – Lead-lag analysis …")
+
+LAGS = list(range(-3, 4))   # -3 … +3
+
+fig, axes = plt.subplots(4, 2, figsize=(18, 20))
+fig.suptitle("Figure 8: Lead-Lag Analysis – All Four Stations\n"
+             "(Negative lag = climate variable precedes flood)", fontsize=13, fontweight="bold")
+
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st]
+    lbl = STATION_LABELS[st]
+
+    corr_matrix = np.zeros((len(FEATURES), len(LAGS)))
+    for fi, feat in enumerate(FEATURES):
+        for li, lag in enumerate(LAGS):
+            shifted = df[feat].shift(-lag)       # shift flood label by lag
+            rho, _ = stats.spearmanr(shifted.dropna(),
+                                     df["Flood"].loc[shifted.dropna().index])
+            corr_matrix[fi, li] = rho
+
+    # Heatmap
+    ax = axes[row_i, 0]
+    short = [f.split(" (")[0] for f in FEATURE_LABELS]
+    lag_labels = [str(l) for l in LAGS]
+    sns.heatmap(corr_matrix, ax=ax,
+                xticklabels=lag_labels, yticklabels=short,
+                annot=True, fmt=".2f", cmap="RdBu_r",
+                vmin=-0.8, vmax=0.8, linewidths=0.5, annot_kws={"size": 8},
+                cbar_kws={"shrink": 0.8})
+    ax.set_title(f"{lbl} – Spearman Corr vs Lag (months)", fontsize=10)
+    ax.set_xlabel("Lag (months)"); ax.set_ylabel("")
+
+    # Line profiles for 3 key variables
+    ax = axes[row_i, 1]
+    key_feats = ["Rainfall", "Cloud_Coverage", "Bright_Sunshine"]
+    key_labels= ["Rainfall", "Cloud Coverage", "Bright Sunshine"]
+    key_cols  = ["#1f77b4", "#ff7f0e", "#2ca02c"]
+    for fi_name, fl, fc in zip(key_feats, key_labels, key_cols):
+        fi = FEATURES.index(fi_name)
+        ax.plot(LAGS, corr_matrix[fi], "o-", color=fc, linewidth=2, markersize=6, label=fl)
+    ax.axvline(0, color="gray", linestyle="--", alpha=0.6)
+    ax.axhline(0, color="gray", linestyle="-",  alpha=0.3)
+    ax.fill_betweenx([-1, 1], 0, 3, alpha=0.07, color="green", label="Forecast zone")
+    ax.set_xlim(-3, 3); ax.set_ylim(-0.8, 0.9)
+    ax.set_title(f"{lbl} – Lead-Lag Profiles", fontsize=10)
+    ax.set_xlabel("Lag (months)"); ax.set_ylabel("Spearman ρ")
+    ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig("figures/figure_08_lead_lag.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_08_lead_lag.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 9 – Flood Precursor & Onset Analysis
+#   Per station: P(Flood | lag-1 rainfall quintile) |
+#                Transition probability by month |
+#                Flood ACF
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 9 – Flood precursor & onset …")
+
+def sm_acf(x, nlags=12, **kwargs):
+    """Compute autocorrelation function up to nlags."""
+    x = np.asarray(x, dtype=float)
+    x = x - x.mean()
+    n = len(x)
+    c0 = np.dot(x, x) / n
+    acf_vals = [1.0]
+    for k in range(1, nlags + 1):
+        ck = np.dot(x[k:], x[:-k]) / n
+        acf_vals.append(ck / c0)
+    return np.array(acf_vals)
+
+fig, axes = plt.subplots(4, 3, figsize=(18, 20))
+fig.suptitle("Figure 9: Flood Precursor & Onset Analysis – All Four Stations", fontsize=13, fontweight="bold")
+
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st].copy()
+    lbl = STATION_LABELS[st]
+    col = COLORS[st]
+
+    df["lag1_rain"] = df["Rainfall"].shift(1)
+
+    # (a) P(Flood | lag-1 rainfall quintile)
+    ax = axes[row_i, 0]
+    df_valid = df.dropna(subset=["lag1_rain"])
+    df_valid = df_valid.copy()
+    df_valid["Q5"] = pd.qcut(df_valid["lag1_rain"], 5, labels=False, duplicates="drop") + 1
+    q_prob = df_valid.groupby("Q5")["Flood"].mean() * 100
+    ax.bar(q_prob.index, q_prob.values, color=col, alpha=0.85, edgecolor="white")
+    ax.set_title(f"{lbl}\n(a) P(Flood | Lag-1 Rainfall Quintile)", fontsize=10)
+    ax.set_xlabel("Quintile (1=driest, 5=wettest)"); ax.set_ylabel("P(Flood) %")
+    ax.set_xticks(range(1, 6))
+
+    # (b) P(Flood next month | current month)
+    ax = axes[row_i, 1]
+    df["next_flood"] = df["Flood"].shift(-1)
+    monthly_trans = df.groupby("Month")["next_flood"].mean() * 100
+    ax.bar(monthly_trans.index, monthly_trans.values, color=col, alpha=0.85, edgecolor="white")
+    ax.set_title(f"{lbl}\n(b) P(Flood Next Month | Calendar Month)", fontsize=10)
+    ax.set_xlabel("Month"); ax.set_ylabel("P(Flood next month) %")
+    ax.set_xticks(range(1, 13))
+    ax.set_xticklabels(["J","F","M","A","M","J","J","A","S","O","N","D"], fontsize=8)
+
+    # (c) Flood ACF
+    ax = axes[row_i, 2]
+    acf_vals = sm_acf(df["Flood"].values, nlags=12, fft=False, alpha=None)
+    conf95 = 1.96 / np.sqrt(len(df))
+    lags_acf = np.arange(len(acf_vals))
+    ax.bar(lags_acf, acf_vals, color=col, alpha=0.8, edgecolor="white")
+    ax.axhline(conf95,  color="red", linestyle="--", alpha=0.7, label="95% CI")
+    ax.axhline(-conf95, color="red", linestyle="--", alpha=0.7)
+    ax.axhline(0, color="gray", linewidth=0.8)
+    ax.set_title(f"{lbl}\n(c) Flood ACF", fontsize=10)
+    ax.set_xlabel("Lag (months)"); ax.set_ylabel("Autocorrelation")
+    ax.legend(fontsize=8); ax.set_xlim(-0.5, 13)
+
+plt.tight_layout()
+plt.savefig("figures/figure_09_precursor_onset.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_09_precursor_onset.png")
+
+
+# ═════════════════════════════════════════════════════════════
+# FIGURE 10 – Multi-Month Ahead Forecast Performance
+#   Per station: AUC/F1 by horizon | ROC at horizons |
+#                P(Flood | lag-1 cloud coverage quartile)
+# ═════════════════════════════════════════════════════════════
+print("Plotting Figure 10 – Multi-month ahead forecast …")
+
+fig, axes = plt.subplots(4, 3, figsize=(18, 22))
+fig.suptitle("Figure 10: Multi-Month Ahead Flood Forecasting Performance", fontsize=13, fontweight="bold")
+
+for row_i, st in enumerate(STATIONS):
+    df  = station_dfs[st].copy()
+    lbl = STATION_LABELS[st]
+    col = COLORS[st]
+    X, y, scaler = get_scaled(df)
+
+    horizons = [0, 1, 2]
+    auc_by_h = []; f1_by_h = []
+    roc_data  = []
+
+    for h in horizons:
+        # Shift features forward (or target back) by h months
+        feat_arr = np.roll(X, h, axis=0)
+        if h > 0:
+            feat_arr[:h] = np.nan
+        df_h = pd.DataFrame(feat_arr)
+        df_h["Flood"] = y
+        df_h = df_h.dropna()
+        Xh = df_h.iloc[:, :-1].values
+        yh = df_h["Flood"].values
+
+        if len(np.unique(yh)) < 2:
+            auc_by_h.append(0); f1_by_h.append(0)
+            roc_data.append((np.array([0,1]), np.array([0,1]), 0))
+            continue
+
+        X_tr, X_te, y_tr, y_te = train_test_split(Xh, yh, test_size=0.2,
+                                                   random_state=42, stratify=yh)
+        rf_h = RandomForestClassifier(n_estimators=200, max_depth=8,
+                                      class_weight="balanced", min_samples_leaf=2, random_state=42)
+        rf_h.fit(X_tr, y_tr)
+        yp = rf_h.predict(X_te)
+        yprob = rf_h.predict_proba(X_te)[:, 1]
+
+        auc = roc_auc_score(y_te, yprob) if len(np.unique(y_te)) > 1 else 0
+        f1  = f1_score(y_te, yp, zero_division=0)
+        fpr, tpr, _ = roc_curve(y_te, yprob)
+        auc_by_h.append(auc); f1_by_h.append(f1)
+        roc_data.append((fpr, tpr, auc))
+
+    # (a) AUC & F1 by horizon
+    ax = axes[row_i, 0]
+    x = np.arange(len(horizons))
+    ax.bar(x - 0.2, auc_by_h, 0.4, label="AUC", color=col, alpha=0.85, edgecolor="white")
+    ax.bar(x + 0.2, f1_by_h,  0.4, label="F1",  color=col, alpha=0.45, edgecolor="white", hatch="//")
+    ax.set_xticks(x)
+    ax.set_xticklabels(["Same Month", "1-Month Ahead", "2-Month Ahead"], fontsize=8)
+    ax.set_ylim(0, 1.15); ax.legend(fontsize=8)
+    ax.set_title(f"{lbl}\n(a) AUC & F1 by Forecast Horizon", fontsize=10)
+    ax.set_ylabel("Score")
+    for xi, (a, f) in enumerate(zip(auc_by_h, f1_by_h)):
+        ax.text(xi-0.2, a+0.01, f"{a:.3f}", ha="center", fontsize=7)
+        ax.text(xi+0.2, f+0.01, f"{f:.3f}", ha="center", fontsize=7)
+
+    # (b) ROC curves at all horizons
+    ax = axes[row_i, 1]
+    horizon_styles = ["-", "--", ":"]
+    horizon_labels = ["Same Month", "1-Month Ahead", "2-Month Ahead"]
+    for hi, (fpr, tpr, auc) in enumerate(roc_data):
+        ax.plot(fpr, tpr, linestyle=horizon_styles[hi], color=col, linewidth=2,
+                label=f"{horizon_labels[hi]} (AUC={auc:.3f})")
+    ax.plot([0,1],[0,1],"gray",lw=0.8,linestyle=":")
+    ax.set_title(f"{lbl}\n(b) ROC Curves by Horizon", fontsize=10)
+    ax.set_xlabel("FPR"); ax.set_ylabel("TPR")
+    ax.legend(fontsize=7)
+
+    # (c) P(Flood | lag-1 Cloud Coverage quartile)
+    ax = axes[row_i, 2]
+    df["lag1_cloud"] = df["Cloud_Coverage"].shift(1)
+    df_valid = df.dropna(subset=["lag1_cloud"]).copy()
+    df_valid["Q4"] = pd.qcut(df_valid["lag1_cloud"], 4, labels=False, duplicates="drop") + 1
+    q4_prob = df_valid.groupby("Q4")["Flood"].mean() * 100
+    ax.bar(q4_prob.index, q4_prob.values, color=col, alpha=0.85, edgecolor="white")
+    ax.set_title(f"{lbl}\n(c) P(Flood | Lag-1 Cloud Coverage Quartile)", fontsize=10)
+    ax.set_xlabel("Quartile (1=least cloudy, 4=most cloudy)"); ax.set_ylabel("P(Flood) %")
+    ax.set_xticks(range(1, 5))
+
+plt.tight_layout()
+plt.savefig("figures/figure_10_multi_horizon.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Saved figures/figure_10_multi_horizon.png")
+
+
+# ─────────────────────────────────────────────────────────────
+# DONE
+# ─────────────────────────────────────────────────────────────
+print("\n" + "="*60)
+print("All figures saved to ./figures/")
+print("="*60)
+print("\nSummary of output files:")
+for f in sorted(os.listdir("figures")):
+    path = os.path.join("figures", f)
+    size = os.path.getsize(path) // 1024
+    print(f"  {f}  ({size} KB)")
